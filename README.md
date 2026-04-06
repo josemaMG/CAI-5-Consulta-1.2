@@ -13,18 +13,15 @@
   <p><strong>Avalamos Zscaler por sus >150 PoPs, garantizando baja latencia global sin vendor lock-in. Operaremos nativamente en la nube y todo se desplegará como código.</strong></p>
   
   <p>
-    <a href="#1️⃣-despliegue-iac-api">Despliegue IaC</a> •
-    <a href="#2️⃣-filtrado-url-zia">Filtrado URL</a> •
-    <a href="#3️⃣-inspección-tlssaas-y-control-de-aplicaciones">Inspección TLS</a> •
-    <a href="#4️⃣-prevención-dlp-y-pci-dss">Prevention DLP</a> •
-    <a href="#5️⃣-trazabilidad-y-alertas-nis2">Alertas NIS2</a> •
-    <a href="#6️⃣-operatividad-sre-y-mantenimiento">SRE & Mantenimiento</a>
+    <a href="#arquitectura">🏛 Arquitectura de la Solución</a> •
+    <a href="#automatizacion">🛠 Automatización y Políticas de Seguridad</a> •
+    <a href="#monitorizacion">📊 Monitorización SRE y Cumplimiento Normativo</a>
   </p>
 </div>
 
 ---
 
-## 🏛 Arquitectura de la Solución
+<h2 id="arquitectura">🏛 Arquitectura de la Solución</h2>
 
 El siguiente diagrama detalla la orquestación e infraestructura como código empleada con Terraform para Zscaler, gestionando de forma unificada y segura todos los bordes normativos.
 
@@ -102,102 +99,214 @@ flowchart LR
 ---
 
 <details open>
-<summary><h2>🛠 Automatización y Políticas de Seguridad</h2></summary>
+<summary><h2 id="automatizacion">🛠 Automatización y Políticas de Seguridad</h2></summary>
 
 ### 1️⃣ Despliegue IaC (API)
 
-Terraform orquestará las políticas centralizadamente a través de la API de Zscaler, evitando configurar individualmente los 386 edges. La autenticación se inyecta de forma segura mediante variables de entorno en el pipeline CI/CD.
+Antes de crear políticas, debemos inicializar el proveedor. En un entorno profesional, nunca escribimos las contraseñas en el código, sino que las pasamos dinámicamente desde el pipeline (GitLab CI/CD) usando variables.
 
 ```terraform
 terraform {
   required_providers {
+    # Usamos el provider oficial de Zscaler Internet Access (ZIA)
     zia = {
       source  = "zscaler/zia"
-      version = "~> 2.0"
+      version = "~> 2.7" # Versión recomendada para estabilidad
     }
   }
 }
 
-# La API KEY y credenciales se leen desde el entorno (ZIA_API_KEY, etc.)
-provider "zia" {} 
+# Definimos las variables que Terraform esperará recibir de GitLab
+variable "zia_api_key" { type = string, sensitive = true }
+variable "zia_username" { type = string, sensitive = true }
+variable "zia_password" { type = string, sensitive = true }
+variable "zia_cloud" { default = "zscaler.net" }
+
+# Autenticación contra el portal central de Zscaler
+provider "zia" {
+  api_key  = var.zia_api_key
+  username = var.zia_username
+  password = var.zia_password
+  zscaler_cloud = var.zia_cloud
+}
 ```
 
-### 2️⃣ Filtrado URL (ZIA)
+### 2️⃣ Políticas de Filtrado URL (ZIA)
 
-Segmentaremos la navegación creando reglas específicas. Por ejemplo, para los **Mostradores**, bloqueamos las categorías de alto riesgo exigidas:
+Aquí configuramos los tres escenarios exigidos por la aerolínea: Bloqueo de Alto Riesgo, Zero Trust para mecánicos y Bloqueo de Ocio.
 
 ```terraform
+# A) BLOQUEO ALTO RIESGO (Mostradores)
 resource "zia_url_filtering_rules" "bloqueo_mostradores" {
-  name           = "Bloqueo Alto Riesgo - Mostradores"
-  action         = "BLOCK"
+  name           = "SEC-URL-Mostradores-BloqueoRiesgo"
+  description    = "Bloqueo estricto de Phishing, Dominios Recientes y C&C"
   state          = "ENABLED"
+  action         = "BLOCK"
+  order          = 1 # Prioridad alta
   protocols      = ["ANY_RULE"]
+  
+  # Categorías nativas de Zscaler a bloquear
   url_categories = ["NEWLY_REGISTERED_DOMAINS", "PHISHING", "BOTNET"]
-  # Se aplicaría al "Location" o grupo correspondiente a los mostradores
+  
+  # Faltaría el ID del grupo o departamento "Mostradores"
+  # departments { id = [data.zia_department_management.mostradores.id] }
+}
+
+# B) ZERO TRUST / LISTA BLANCA (Mecánicos y Rampa)
+# 1º Creamos la categoría personalizada (Whitelist)
+resource "zia_url_categories" "manuales_aviacion" {
+  configured_name = "Manuales-Boeing-Airbus"
+  urls            = ["*.boeing.com", "*.airbus.com", "mantenimiento.aerolinea.internal"]
+  type            = "URL_CATEGORY"
+}
+
+# 2º Regla que PERMITE solo la categoría anterior
+resource "zia_url_filtering_rules" "allow_manuales_rampa" {
+  name           = "SEC-URL-Rampa-PermitirManuales"
+  state          = "ENABLED"
+  action         = "ALLOW"
+  order          = 2
+  url_categories = [zia_url_categories.manuales_aviacion.id]
+}
+
+# 3º Regla Catch-All que BLOQUEA el resto de Internet a este grupo
+resource "zia_url_filtering_rules" "block_all_rampa" {
+  name           = "SEC-URL-Rampa-BloquearResto"
+  state          = "ENABLED"
+  action         = "BLOCK"
+  order          = 3 # Actúa si no hizo match la regla 2
+  protocols      = ["ANY_RULE"]
+  url_categories = ["ANY"]
+}
+
+# C) BLOQUEO DE OCIO CON PÁGINA CAUTIVA (Redes Aeropuertos)
+resource "zia_url_filtering_rules" "bloqueo_ocio" {
+  name           = "SEC-URL-Ocio-Aeropuertos"
+  state          = "ENABLED"
+  action         = "BLOCK"
+  order          = 4
+  
+  url_categories = ["STREAMING_MEDIA", "ENTERTAINMENT", "SOCIAL_MEDIA"]
+  
+  # Al bloquear, Zscaler mostrará automáticamente su página de notificación
+  # Esta página se customiza en la consola de Zscaler con el mensaje corporativo
 }
 ```
 
-> [!NOTE]
-> Para los **aeropuertos**, se haría una regla similar bloqueando `STREAMING_MEDIA` y `SOCIAL_MEDIA`, vinculándola a una página de bloqueo corporativa.
+### 3️⃣ Inspección TLS/HTTPS en Entornos SaaS
 
-### 3️⃣ Inspección TLS/SaaS y Control de Aplicaciones
-
-Para identificar **Shadow IT** y malware en el tráfico cifrado de gestión, se habilita la inspección SSL y se aplican reglas de Cloud App Control que detectan y bloquean usos no autorizados de SaaS.
+Para que Zscaler pueda "leer" el tráfico cifrado y aplicar el DLP o detectar Shadow IT, debemos obligar a que se descifre el tráfico de los empleados de gestión mediante una regla de Inspección SSL.
 
 ```terraform
-resource "zia_cloud_app_control_rule" "bloqueo_shadow_it" {
-  name  = "Auditoria y Bloqueo SaaS No Autorizado"
-  state = "ENABLED"
-  type  = "CLOUD_APP_CONTROL"
-  # Se interviene el tráfico SSL para identificar aplicaciones SaaS de riesgo
+resource "zia_ssl_inspection_rules" "inspeccion_empleados_gestion" {
+  name        = "SEC-SSL-Inspeccion-Gestion"
+  description = "Descifrar trafico SaaS para empleados de gestion"
+  state       = "ENABLED"
+  action      = "DECRYPT" # Fuerza el Man-in-the-Middle seguro
+  
+  # Se aplica a tráfico web y SaaS
+  ssl_traffic = ["HTTPS", "FTPS", "SMTPS"]
+  
+  # Aquí se omiten categorías legales que no se deben descifrar 
+  # (Banca, Salud) para cumplir con el RGPD y políticas de privacidad.
+  url_categories_bypass = ["FINANCE", "HEALTHCARE"]
 }
 ```
 
-### 4️⃣ Prevención DLP y PCI-DSS
+### 4️⃣ Prevención de Pérdida de Datos (DLP) y PCI-DSS
 
-Creamos un diccionario para identificar la PII (pasaportes/tarjetas) y una regla web que bloquee su exfiltración hacia nubes personales si supera las 5 coincidencias.
+Este es el código más crítico. Vamos a definir qué consideramos información confidencial (Diccionario DLP), agruparlo (Engine) y crear la regla de bloqueo.
 
 ```terraform
-# 1. Diccionario DLP para detectar Tarjetas/Pasaportes
-resource "zia_dlp_dictionaries" "pci_dss_pii" {
-  name            = "Proteccion PII y PCI-DSS"
+# 1º Creamos un diccionario para buscar la Etiqueta "CONFIDENTIAL" y PII
+resource "zia_dlp_dictionaries" "pii_pci_dss" {
+  name            = "DLP-Dict-DatosPasajeros"
   dictionary_type = "PATTERNS_AND_PHRASES"
-  # Se configuran internamente los patrones Regex para pasaportes
+  description     = "Diccionario para buscar tarjetas de crédito y etiqueta CONFIDENTIAL"
+
+  # Definimos qué estamos buscando en el tráfico
+  phrases {
+    action = "PATTERN_MATCH_ALL"
+    phrase = "CONFIDENTIAL"
+  }
+  
+  # Expresión regular simulada para pasaportes o tarjetas
+  patterns {
+    action  = "PATTERN_MATCH_ALL"
+    pattern = "^4[0-9]{12}(?:[0-9]{3})?$" # Ejemplo Regex de Visa (PCI-DSS)
+  }
 }
 
-# 2. Regla DLP para bloquear subidas a nubes personales
-resource "zia_dlp_web_rules" "bloquear_nube_personal" {
-  name               = "Bloqueo Subida a Dropbox/WeTransfer"
+# 2º Creamos el Motor DLP (Agrupa diccionarios y define lógicas)
+resource "zia_dlp_engines" "motor_pci_dss" {
+  name             = "DLP-Motor-PCIDSS"
+  engine_expression = "(${zia_dlp_dictionaries.pii_pci_dss.id})"
+}
+
+# 3º Creamos la Regla Web DLP para bloquear la subida a nubes personales
+resource "zia_dlp_web_rules" "bloqueo_nubes_personales" {
+  name               = "SEC-DLP-Bloqueo-WeTransfer"
+  description        = "Bloquea exfiltración de PII a nubes de almacenamiento"
   action             = "BLOCK"
-  dlp_engines        = [zia_dlp_dictionaries.pci_dss_pii.id]
-  cloud_applications = ["DROPBOX", "WETRANSFER"]
-  # Si el match_count es > 5, la regla bloquea la carga HTTP/HTTPS
+  state              = "ENABLED"
+  order              = 1
+  
+  # Asociamos el motor DLP creado arriba
+  dlp_engines        = [zia_dlp_engines.motor_pci_dss.id]
+  
+  # La regla exige que haya más de 5 coincidencias (ej: 5 tarjetas o pasaportes)
+  match_only         = false
+  min_match_count    = 6 
+
+  # Aplicamos esto SOLO cuando el destino es almacenamiento en la nube
+  cloud_applications = ["DROPBOX", "WETRANSFER", "GOOGLE_DRIVE"]
 }
 ```
 
 </details>
 
 <details open>
-<summary><h2>📊 Monitorización SRE y Cumplimiento Normativo</h2></summary>
+<summary><h2 id="monitorizacion">📊 Monitorización SRE y Cumplimiento Normativo</h2></summary>
 
-### 5️⃣ Trazabilidad y Alertas (NIS2)
+### 5️⃣ Trazabilidad, Alertas y Cumplimiento NIS2
 
-Para cumplir con la directiva **NIS2** (reporte < 24h), auditamos "quién cambia qué" y automatizamos la respuesta a incidentes configurando una suscripción de Webhook que dispare las alertas de DLP directamente al SIEM/SOAR de la aerolínea.
+Para cumplir con la directiva europea NIS2, la aerolínea necesita tener trazabilidad en tiempo real de estas alertas. Usamos un Webhook para inyectar estos logs directamente en el SIEM corporativo.
 
 ```terraform
-resource "zia_webhook_subscription" "soc_alerting" {
-  name     = "Integracion SIEM - Incidentes NIS2"
-  url      = "https://siem.aerolinea.com/api/webhook"
+resource "zia_webhook_subscription" "alerta_siem_nis2" {
+  name     = "Integracion-SIEM-SOC-NIS2"
   status   = "ENABLED"
-  # Zscaler enviará un payload JSON automático al SIEM cada vez que salte el DLP
+  
+  # Endpoint de la aerolínea que recibe las alertas
+  url      = "https://siem-soc.aerolinea.com/api/v1/zscaler-webhook"
+  
+  # En producción, se utiliza un token Bearer para asegurar el webhook
+  headers {
+    key   = "Authorization"
+    value = "Bearer ${var.webhook_secret_token}"
+  }
+
+  # Indicamos qué información queremos enviar al SIEM
+  # En este caso, incidentes del DLP y auditoría de cambios de administrador
+  subscription_types = ["DLP_VIOLATION", "AUDIT_LOG"]
+  
+  # Plantilla JSON para formatear el reporte que llegará al SIEM
+  payload_template = <<EOF
+  {
+    "timestamp": "${TIME}",
+    "incident_type": "${TYPE}",
+    "user": "${USER}",
+    "action_taken": "${ACTION}",
+    "severity": "CRITICAL"
+  }
+  EOF
 }
 ```
 
-### 6️⃣ Operatividad SRE y Mantenimiento
+### 6️⃣ Aspectos Operativos: SRE de Redes
 
-Para cumplir las normativas (**NIS2**, **PCI-DSS**, **EASA Part-IS**) sin impactar el negocio, actuaremos como SRE de Redes. 
-
-Dado que Terraform orquesta la nube, el equipo operativo local optimizará el balance seguridad/eficiencia usando `bcc-tools` (**eBPF**) para obtener observabilidad directa en el kernel de los sistemas de rampa y mostradores, evitando cuellos de botella en la inspección de paquetes.
+Aunque Terraform se encarga del despliegue en la nube, el rol del SRE de Redes debe asegurar que estas políticas (especialmente la de Inspección SSL, que consume muchos recursos) no disparen la latencia.
+En el informe técnico, acompañaríamos este código indicando que, a nivel de endpoint, se utilizarán scripts de `bcc-tools` (basados en eBPF) para monitorizar el overhead de cifrado/descifrado en el kernel, garantizando que el KPI de eficacia DLP no penalice la velocidad de las operativas aéreas.
 
 > [!TIP]
 > El éxito de estas políticas automatizadas se demostrará en el cuadro de mandos ejecutivo mediante el siguiente KPI:
